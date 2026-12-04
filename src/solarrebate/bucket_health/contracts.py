@@ -80,11 +80,15 @@ class TariffGuideSignalBundle:
     slr_active_schema: str
     slr_signals: Dict[str, TariffGuideResolvedSignal] = field(default_factory=dict)
     slr_guardrail: TariffGuideGuardrailSummary = field(default_factory=TariffGuideGuardrailSummary)
+    slr_feedback_guardrail: Any = None
 
     def serialize_slr_bundle(self) -> Dict[str, Any]:
-        return {
+        slr_payload: Dict[str, Any] = {
             "telemetry_generation": self.slr_tel_gen,
             "active_schema": self.slr_active_schema,
             "signals": {k: v.serialize_slr_signal() for k, v in sorted(self.slr_signals.items())},
             "guardrail": self.slr_guardrail.serialize_slr_guardrail(),
         }
+        if self.slr_feedback_guardrail is not None and hasattr(self.slr_feedback_guardrail, "serialize_slr_feedback_guardrail"):
+            slr_payload["feedback_guardrail"] = self.slr_feedback_guardrail.serialize_slr_feedback_guardrail()
+        return slr_payload

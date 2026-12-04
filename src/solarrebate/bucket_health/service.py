@@ -8,6 +8,10 @@ from solarrebate.bucket_health.chi_monitor import (
     slr_convert_to_canonical_unit,
     slr_resolve_point_in_time_signals,
 )
+from solarrebate.bucket_health.feedback_buckets import (
+    slr_build_feedback_overview,
+    slr_current_experiment_generation,
+)
 
 
 class TariffGuideTelemetryService:
@@ -89,9 +93,13 @@ class TariffGuideTelemetryService:
         slr_readings = self.list_slr_points()
         slr_res = slr_resolve_point_in_time_signals(tariff_plans, slr_readings, slr_at)
         slr_grd = slr_compute_srm_guardrail(slr_readings, slr_at)
+        # 回执核账失败上报形成的分桶护栏：只评估当前实验世代，避免熔断跃迁后的旧样本立即重复触发。
+        slr_exp_gen = slr_current_experiment_generation(self._slr_conn)
+        slr_fb_grd = slr_build_feedback_overview(self._slr_conn, slr_experiment_gen=slr_exp_gen)
         return TariffGuideSignalBundle(
             slr_tel_gen=self.current_slr_tel_gen(),
             slr_active_schema=self.active_slr_schema(),
             slr_signals=slr_res,
             slr_guardrail=slr_grd,
+            slr_feedback_guardrail=slr_fb_grd,
         )

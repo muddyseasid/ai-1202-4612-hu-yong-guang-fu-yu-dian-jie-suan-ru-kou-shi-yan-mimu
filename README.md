@@ -16,9 +16,9 @@
 - **M2 `tariff_catalog`（结算方案目录增量）**：隔离缺费率项草稿并按乐观锁执行目录发布与撤回。
 - **M3 `eligibility_fence`（并网资格与停办拦截）**：按半开结算期与停办清单拦截失效的余电结算方案。
 - **M4 `plan_recall`（电价条文与县域召回）**：组合电价倒排与县域适配规则进行抗尺差 RRF 召回。
-- **M5 `bucket_health`（分桶健康与失衡监测）**：双时点汇总实验桶失败归因与 SRM 偏移并在缺测时保守兜底。
-- **M6 `traffic_splitter`（正交互斥分流与降级）**：执行冲突域互斥分桶，触发失败阈值即持久化熔断并回退对照组。
-- **M7 `experiment_audit`（实验归因与回执核对）**：记录分桶、层版本与熔断态，实验变更后作废旧会话回执。
+- **M5 `bucket_health`（分桶健康与失衡监测）**：双时点汇总实验桶失败归因与 SRM 偏移并在缺测时保守兜底；回执核账失败按层/批次/实际分组/实验世代实时入桶，覆盖率与样本门控防止“同批没报齐、少量失败误停”。
+- **M6 `traffic_splitter`（正交互斥分流与降级）**：执行冲突域互斥分桶，触发失败阈值即持久化熔断并回退对照组；自动熔断单调跃迁实验世代。
+- **M7 `experiment_audit`（实验归因与回执核对）**：记录户号、实验层、实际分组、批次、分桶、四维世代与熔断态，实验变更后作废旧会话回执；凭回执的核账失败上报幂等去重（重试不重复累加桶失败数），熔断后晚到样本仍留存复盘，熔断当次及之后签发的回执绑定新实验世代。
 
 ## 快速开始
 
@@ -34,6 +34,21 @@ PYTHONPATH=src python3 -m solarrebate demo-dirty
 # 3. 启动 HTTP 服务（默认端口 18251）
 PYTHONPATH=src python3 -m solarrebate serve --host 0.0.0.0 --port 18251
 ```
+
+### 回执核账失败 → 护栏熔断闭环
+
+```bash
+# 农户经现有引导路由获取回执（带户号、实验层、实际分组与实验世代）
+PYTHONPATH=src python3 -m solarrebate route-rebate --query "屋顶卖电核对 余电" \
+  --at "2026-12-02T12:00:00Z" --zone "鲁南农网" \
+  --subject-id HH-001 --household-id HH-001 --layer guard_layer --batch-id BATCH-1
+# 凭回执上报核账失败（同一回执重试幂等，桶失败数不重复累加）
+PYTHONPATH=src python3 -m solarrebate failure-report --receipt-id SPL-XXXXXXXXXXXX
+# 查看分桶计数、覆盖率门控与熔断/实验世代
+PYTHONPATH=src python3 -m solarrebate buckets --layer guard_layer
+```
+
+HTTP 等价链路：`POST /api/v1/rebates` 出引导与回执 → `POST /api/v1/receipts/<id>/feedback`（体含 `"failure": true`，或专用 `/failure` 路由）→ `GET /api/v1/buckets`。覆盖率门限默认 `coverage>=0.5`、`samples>=3`、`failures>=2`、失败率 `>0.05`，可用请求体 `guardrail` 或 `SLR_FB_*` 环境变量调整。
 
 ## 运行测试
 

@@ -14,6 +14,7 @@ from solarrebate.db_store import SolarGridLedger, resolve_slr_db_path
 from solarrebate.http_app import create_slr_http_server
 from solarrebate.pipeline import (
     TariffGuidePipelineConflictError,
+    TariffGuidePipelineReceiptNotFoundError,
     TariffGuidePipelineStaleReceiptError,
     RebateRouterPipeline,
 )
@@ -62,7 +63,9 @@ def build_slr_parser() -> argparse.ArgumentParser:
     p_query.add_argument("--zone", default="", help="目标业务分区（grid_county）")
     p_query.add_argument("--limit", type=int, default=5, help="最大返回条数")
     p_query.add_argument("--user-id", default=None, help="访问授权用户标识")
-    p_query.add_argument("--subject-id", default="", help="实验分流主体标识")
+    p_query.add_argument("--subject-id", default="", help="实验分流主体标识（通常为电表/户号主体）")
+    p_query.add_argument("--household-id", default="", help="农户户号（签发回执时落库）")
+    p_query.add_argument("--batch-id", default="", help="同批曝光批次号（覆盖率护栏分组）")
     p_query.add_argument("--layer", default="", help="互斥实验层名")
     p_query.add_argument("--history", action="append", default=[], help="多轮会话历史上下文（可多次传入）")
     p_query.add_argument("--export-receipt", default=None, help="原子导出回执 JSON 文件路径")
@@ -88,10 +91,22 @@ def build_slr_parser() -> argparse.ArgumentParser:
     p_verify = sub.add_parser("verify-receipt", help="校验历史回执是否仍然有效")
     p_verify.add_argument("--receipt-id", required=True, help="回执编号")
 
-    p_fb = sub.add_parser("feedback", help="提交绑定回执的确认反馈")
+    p_fb = sub.add_parser("feedback", help="提交绑定回执的确认反馈（--failure 时按核账失败上报走护栏）")
     p_fb.add_argument("--receipt-id", required=True, help="回执编号")
     p_fb.add_argument("--note", default="cli_confirmed", help="反馈备注")
     p_fb.add_argument("--at", default="2026-12-02T11:15:00Z", help="反馈时间戳")
+    p_fb.add_argument("--failure", action="store_true", help="按核账失败上报处理（幂等入桶与覆盖率护栏）")
+
+    p_fr = sub.add_parser("failure-report", help="凭回执上报核账失败（幂等入桶并驱动覆盖率门控护栏）")
+    p_fr.add_argument("--receipt-id", required=True, help="回执编号")
+    p_fr.add_argument("--note", default="cli_reconcile_failed", help="失败备注")
+    p_fr.add_argument("--result", default="failure", help="结果标记（failure/failed/核账失败 等）")
+    p_fr.add_argument("--expected-exposures", type=int, default=0, help="该同批曝光的预期样本量（可选）")
+    p_fr.add_argument("--at", default="2026-12-02T11:20:00Z", help="上报时间戳")
+
+    p_buckets = sub.add_parser("buckets", help="查看回执失败分桶计数与覆盖率门控状态")
+    p_buckets.add_argument("--layer", default="", help="仅查看指定实验层")
+    p_buckets.add_argument("--experiment-gen", type=int, default=None, help="仅查看指定实验世代")
 
     return parser
 
@@ -153,6 +168,8 @@ def run_slr_cli(argv: Optional[Sequence[str]] = None) -> int:
                 layer=ns.layer,
                 history=ns.history or None,
                 export_receipt_path=export_path,
+                household_id=ns.household_id or None,
+                batch_id=ns.batch_id or "",
             )
             _print_slr_json(out)
             return 0
@@ -213,11 +230,44 @@ def run_slr_cli(argv: Optional[Sequence[str]] = None) -> int:
             return 0 if chk["valid"] else 2
 
         if ns.command == "feedback":
-            _print_slr_json(pipe.submit_slr_feedback(ns.receipt_id, ns.note, ns.at))
+            if getattr(ns, "failure", False):
+                _print_slr_json(
+                    pipe.submit_slr_receipt_failure(
+                        ns.receipt_id,
+                        {"note": ns.note, "failure": True, "result": "failure"},
+                        ns.at,
+                    )
+                )
+            else:
+                _print_slr_json(pipe.submit_slr_feedback(ns.receipt_id, ns.note, ns.at))
+            return 0
+
+        if ns.command == "failure-report":
+            res = pipe.submit_slr_receipt_failure(
+                ns.receipt_id,
+                {
+                    "note": ns.note,
+                    "result": ns.result,
+                    "failure": True,
+                    "expected_exposures": ns.expected_exposures,
+                    "at": ns.at,
+                },
+                ns.at,
+            )
+            _print_slr_json(res)
+            return 0
+
+        if ns.command == "buckets":
+            _print_slr_json(pipe.list_slr_feedback_buckets(layer=ns.layer, experiment_generation=ns.experiment_gen))
             return 0
 
         return 2
-    except (TariffGuidePipelineConflictError, TariffGuidePipelineStaleReceiptError, ValueError) as exc:
+    except (
+        TariffGuidePipelineConflictError,
+        TariffGuidePipelineStaleReceiptError,
+        TariffGuidePipelineReceiptNotFoundError,
+        ValueError,
+    ) as exc:
         _print_slr_json({"error": str(exc)})
         return 2
     finally:

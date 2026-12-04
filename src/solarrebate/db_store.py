@@ -20,7 +20,7 @@ def resolve_slr_db_path(explicit_path: Optional[str] = None) -> Path:
 
 
 def _build_slr_schema_statements() -> Tuple[str, ...]:
-    """构造户用光伏余电结算入口实验所需的 9 张业务与版本台账表 DDL。"""
+    """构造户用光伏余电结算入口实验所需的 10 张业务与版本台账表 DDL（含回执失败上报台账）。"""
     return (
         """
         CREATE TABLE IF NOT EXISTS slr_edition_ledger (
@@ -105,7 +105,29 @@ def _build_slr_schema_statements() -> Tuple[str, ...]:
             slr_editions_json TEXT NOT NULL,
             slr_edition_digest TEXT NOT NULL,
             slr_result_ids_json TEXT NOT NULL,
-            slr_feedback_cnt INTEGER NOT NULL DEFAULT 0
+            slr_feedback_cnt INTEGER NOT NULL DEFAULT 0,
+            slr_household_id TEXT NOT NULL DEFAULT '',
+            slr_exp_layer TEXT NOT NULL DEFAULT '',
+            slr_assigned_arm TEXT NOT NULL DEFAULT '',
+            slr_batch_id TEXT NOT NULL DEFAULT '',
+            slr_experiment_gen INTEGER NOT NULL DEFAULT 1
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS slr_failure_reports (
+            slr_report_id TEXT PRIMARY KEY,
+            slr_receipt_id TEXT NOT NULL UNIQUE,
+            slr_household_id TEXT NOT NULL DEFAULT '',
+            slr_exp_layer TEXT NOT NULL DEFAULT '',
+            slr_assigned_arm TEXT NOT NULL DEFAULT '',
+            slr_batch_id TEXT NOT NULL DEFAULT '',
+            slr_bound_exp_gen INTEGER NOT NULL DEFAULT 1,
+            slr_result_code TEXT NOT NULL DEFAULT 'SLR_RECONCILE_FAILED',
+            slr_note TEXT NOT NULL DEFAULT '',
+            slr_expected_n INTEGER NOT NULL DEFAULT 0,
+            slr_payload_json TEXT NOT NULL DEFAULT '{}',
+            slr_reported_at TEXT NOT NULL,
+            slr_ingested_at TEXT NOT NULL
         )
         """,
         """
@@ -117,7 +139,26 @@ def _build_slr_schema_statements() -> Tuple[str, ...]:
         """,
         "CREATE INDEX IF NOT EXISTS idx_slr_tel_item ON slr_telemetry_feed (plan_id, slr_sampled_at)",
         "CREATE INDEX IF NOT EXISTS idx_slr_rest_item ON slr_restriction_rules (plan_id, slr_is_blocked)",
+        "CREATE INDEX IF NOT EXISTS idx_slr_fb_bucket ON slr_failure_reports (slr_exp_layer, slr_assigned_arm, slr_bound_exp_gen)",
+        "CREATE INDEX IF NOT EXISTS idx_slr_rcpt_bucket ON slr_issued_receipts (slr_exp_layer, slr_assigned_arm, slr_experiment_gen)",
     )
+
+
+_SLR_RECEIPT_MIGRATION_COLUMNS: Tuple[Tuple[str, str], ...] = (
+    ("slr_household_id", "TEXT NOT NULL DEFAULT ''"),
+    ("slr_exp_layer", "TEXT NOT NULL DEFAULT ''"),
+    ("slr_assigned_arm", "TEXT NOT NULL DEFAULT ''"),
+    ("slr_batch_id", "TEXT NOT NULL DEFAULT ''"),
+    ("slr_experiment_gen", "INTEGER NOT NULL DEFAULT 1"),
+)
+
+
+def migrate_slr_receipt_columns(slr_conn: sqlite3.Connection) -> None:
+    """为旧版 slr_issued_receipts 幂等补列（户号、实验层、实际分组、批次与实验世代）。"""
+    slr_existing = {str(r[1]) for r in slr_conn.execute("PRAGMA table_info(slr_issued_receipts)").fetchall()}
+    for slr_col, slr_decl in _SLR_RECEIPT_MIGRATION_COLUMNS:
+        if slr_col not in slr_existing:
+            slr_conn.execute(f"ALTER TABLE slr_issued_receipts ADD COLUMN {slr_col} {slr_decl}")
 
 
 class SolarGridLedger:
@@ -145,6 +186,7 @@ class SolarGridLedger:
         with self._slr_conn:
             for ddl_sql in _build_slr_schema_statements():
                 self._slr_conn.execute(ddl_sql)
+            migrate_slr_receipt_columns(self._slr_conn)
             for slot_name in SLR_EDITION_SLOTS:
                 self._slr_conn.execute(
                     "INSERT OR IGNORE INTO slr_edition_ledger (slr_domain_slot, slr_generation, slr_updated_at) VALUES (?, ?, ?)",
@@ -161,6 +203,7 @@ class SolarGridLedger:
             "restrictions": "slr_restriction_rules",
             "telemetry_points": "slr_telemetry_feed",
             "receipts": "slr_issued_receipts",
+            "failure_reports": "slr_failure_reports",
         }
         counts: Dict[str, int] = {}
         for label, tbl_name in table_map.items():

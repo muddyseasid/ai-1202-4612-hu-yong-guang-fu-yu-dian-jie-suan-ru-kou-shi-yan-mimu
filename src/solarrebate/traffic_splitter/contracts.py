@@ -58,6 +58,8 @@ class TariffGuideRankingPlan:
     slr_tripped: bool = False
     slr_trip_msg: str = ""
     slr_answer: str = ""
+    slr_exp_layer: str = ""
+    slr_experiment_gen: int = 1
 
     def serialize_slr_plan(self) -> Dict[str, Any]:
         return {
@@ -65,6 +67,9 @@ class TariffGuideRankingPlan:
             "settlement_guides": [e.serialize_slr_entry() for e in self.slr_entries],
             "quota_allocation": dict(self.slr_quotas),
             "experiment_arm": self.slr_exp_arm,
+            "experiment_layer": self.slr_exp_layer,
+            "layer": self.slr_exp_layer,
+            "experiment_generation": self.slr_experiment_gen,
             "breaker_tripped": self.slr_tripped,
             "breaker_reason": self.slr_trip_msg,
             "grounded_answer": self.slr_answer,

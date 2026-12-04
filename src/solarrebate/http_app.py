@@ -10,16 +10,18 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from solarrebate.pipeline import (
     TariffGuidePipelineConflictError,
+    TariffGuidePipelineReceiptNotFoundError,
     TariffGuidePipelineStaleReceiptError,
     RebateRouterPipeline,
 )
+from solarrebate.experiment_audit.failure_report import slr_resolve_batch_id, slr_resolve_household_id
 
 SLR_ROUTES: Tuple[Dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "服务健康检查与四维世代快照"},
     {"method": "GET", "path": "/routes", "summary": "列出全部已注册 HTTP 路由"},
-    {"method": "GET", "path": "/api/v1/editions", "summary": "查询词典、目录、限制与遥测世代"},
-    {"method": "GET", "path": "/api/v1/rebates", "summary": "按查询参数执行户用光伏余电结算入口实验"},
-    {"method": "POST", "path": "/api/v1/rebates", "summary": "按 JSON 请求体执行户用光伏余电结算入口实验"},
+    {"method": "GET", "path": "/api/v1/editions", "summary": "查询词典、目录、限制、遥测世代与实验熔断世代"},
+    {"method": "GET", "path": "/api/v1/rebates", "summary": "按查询参数执行户用光伏余电结算入口实验（现有引导路由）"},
+    {"method": "POST", "path": "/api/v1/rebates", "summary": "按 JSON 请求体执行户用光伏余电结算入口实验并签发绑定户号/层/分组的回执"},
     {"method": "GET", "path": "/api/v1/lexicon", "summary": "列出当前词典规则"},
     {"method": "POST", "path": "/api/v1/lexicon", "summary": "新增或更新词典规则并推进世代"},
     {"method": "GET", "path": "/api/v1/catalog", "summary": "列出在线主目录记录"},
@@ -29,10 +31,15 @@ SLR_ROUTES: Tuple[Dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/restrictions", "summary": "设置或解除禁售/停权约束"},
     {"method": "POST", "path": "/api/v1/grants", "summary": "更新或撤销会话/文档访问授权"},
     {"method": "POST", "path": "/api/v1/telemetry", "summary": "写入双时点遥测或实验指标读数"},
+    {"method": "POST", "path": "/api/v1/feedback", "summary": "通用反馈入口（请求体带 receipt_id；失败标记转入回执失败护栏）"},
     {"method": "POST", "path": "/api/v1/breaker/trip", "summary": "手工触发保护熔断"},
     {"method": "POST", "path": "/api/v1/breaker/reset", "summary": "重置保护熔断开关"},
+    {"method": "GET", "path": "/api/v1/buckets", "summary": "查询回执失败分桶计数、覆盖率门控与熔断状态"},
+    {"method": "GET", "path": "/api/v1/bucket-health", "summary": "分桶健康与覆盖率护栏快照（/api/v1/buckets 别名）"},
     {"method": "GET", "path": "/api/v1/receipts/<receipt_id>", "summary": "核验历史回执是否仍与在线世代一致"},
-    {"method": "POST", "path": "/api/v1/receipts/<receipt_id>/feedback", "summary": "提交绑定回执的业务反馈（陈旧回执返回 409）"},
+    {"method": "POST", "path": "/api/v1/receipts/<receipt_id>/feedback", "summary": "提交绑定回执的反馈；失败上报走幂等分桶护栏（陈旧通用反馈返回 409）"},
+    {"method": "POST", "path": "/api/v1/receipts/<receipt_id>/failure", "summary": "凭回执上报核账失败（幂等，驱动覆盖率门控与自动熔断）"},
+    {"method": "POST", "path": "/api/v1/receipts/<receipt_id>/failure-report", "summary": "核账失败上报别名路由"},
 )
 
 
@@ -113,8 +120,17 @@ class TariffGuideRequestHandler(BaseHTTPRequestHandler):
                     "editions": status["editions"],
                     "active_schema": status["active_schema"],
                     "breaker_tripped": status["breaker_tripped"],
+                    "breaker": status["breaker"],
+                    "experiment_generation": status["experiment_generation"],
                 },
             )
+            return
+
+        if route in ("/api/v1/buckets", "/api/v1/bucket-health"):
+            layer = qs.get("layer", qs.get("experiment_layer", [""]))[0]
+            gen_raw = qs.get("experiment_generation", qs.get("experiment_gen", [""]))[0].strip()
+            gen_val = int(gen_raw) if gen_raw.isdigit() else None
+            self._send_slr_json(HTTPStatus.OK, self._pipe.list_slr_feedback_buckets(layer=layer, experiment_generation=gen_val))
             return
 
         if route == "/api/v1/lexicon":
@@ -137,7 +153,10 @@ class TariffGuideRequestHandler(BaseHTTPRequestHandler):
             zone = qs.get("zone", qs.get("grid_county", [""]))[0]
             user_id = qs.get("user_id", [""])[0] or None
             subject_id = qs.get("subject_id", [""])[0]
-            layer = qs.get("layer", [""])[0]
+            layer = qs.get("layer", qs.get("experiment_layer", [""]))[0]
+            q_values = {k: v[0] for k, v in qs.items()}
+            household_id = slr_resolve_household_id(q_values)
+            batch_id = slr_resolve_batch_id(q_values)
             try:
                 limit = max(1, min(20, int(qs.get("limit", ["5"])[0])))
             except ValueError:
@@ -150,6 +169,8 @@ class TariffGuideRequestHandler(BaseHTTPRequestHandler):
                 user_id=user_id,
                 subject_id=subject_id,
                 layer=layer,
+                household_id=household_id or None,
+                batch_id=batch_id,
             )
             self._send_slr_json(HTTPStatus.OK, result)
             return
@@ -183,6 +204,8 @@ class TariffGuideRequestHandler(BaseHTTPRequestHandler):
             if route == "/api/v1/rebates":
                 hist_raw = body.get("history")
                 hist_list: Optional[List[str]] = [str(x) for x in hist_raw] if isinstance(hist_raw, list) else None
+                household_id = slr_resolve_household_id(body)
+                batch_id = slr_resolve_batch_id(body)
                 res = self._pipe.execute_slr_query(
                     query_text=str(body.get("query", body.get("text", ""))),
                     at=at,
@@ -190,8 +213,10 @@ class TariffGuideRequestHandler(BaseHTTPRequestHandler):
                     limit=max(1, min(20, int(body.get("limit", 5)))),
                     user_id=str(body["user_id"]) if body.get("user_id") else None,
                     subject_id=str(body.get("subject_id", "")),
-                    layer=str(body.get("layer", "")),
+                    layer=str(body.get("layer", body.get("experiment_layer", ""))),
                     history=hist_list,
+                    household_id=household_id or None,
+                    batch_id=batch_id,
                 )
                 self._send_slr_json(HTTPStatus.OK, res)
                 return
@@ -256,15 +281,32 @@ class TariffGuideRequestHandler(BaseHTTPRequestHandler):
                 self._send_slr_json(HTTPStatus.OK, res)
                 return
 
-            if route.startswith("/api/v1/receipts/") and route.endswith("/feedback"):
-                rid = urllib.parse.unquote(route[len("/api/v1/receipts/"):-len("/feedback")])
-                res = self._pipe.submit_slr_feedback(
-                    receipt_id=rid,
-                    note=str(body.get("note", "verified")),
-                    at=at,
-                )
+            if route == "/api/v1/feedback":
+                fb_rid = str(body.get("receipt_id", body.get("receipt", body.get("receipt_id_str", "")))).strip()
+                if not fb_rid:
+                    raise ValueError("SLR_RECEIPT_ID_REQUIRED")
+                res = self._pipe.submit_slr_feedback_request(fb_rid, body, at)
                 self._send_slr_json(HTTPStatus.OK, res)
                 return
+
+            if route.startswith("/api/v1/receipts/"):
+                slr_prefix = "/api/v1/receipts/"
+                slr_rest = route[len(slr_prefix):]
+                if slr_rest.endswith("/feedback"):
+                    rid = urllib.parse.unquote(slr_rest[: -len("/feedback")])
+                    res = self._pipe.submit_slr_feedback_request(rid, body, at)
+                    self._send_slr_json(HTTPStatus.OK, res)
+                    return
+                if slr_rest.endswith("/failure-report"):
+                    rid = urllib.parse.unquote(slr_rest[: -len("/failure-report")])
+                    res = self._pipe.submit_slr_receipt_failure(rid, body, at)
+                    self._send_slr_json(HTTPStatus.OK, res)
+                    return
+                if slr_rest.endswith("/failure"):
+                    rid = urllib.parse.unquote(slr_rest[: -len("/failure")])
+                    res = self._pipe.submit_slr_receipt_failure(rid, body, at)
+                    self._send_slr_json(HTTPStatus.OK, res)
+                    return
 
             self._send_slr_json(
                 HTTPStatus.NOT_FOUND,
@@ -272,6 +314,11 @@ class TariffGuideRequestHandler(BaseHTTPRequestHandler):
             )
         except TariffGuidePipelineConflictError as exc:
             self._send_slr_json(HTTPStatus.CONFLICT, {"error": str(exc), "conflict": True})
+        except TariffGuidePipelineReceiptNotFoundError as exc:
+            self._send_slr_json(
+                HTTPStatus.NOT_FOUND,
+                {"error": "SLR_RECEIPT_NOT_FOUND", "receipt_id": getattr(exc, "slr_receipt_id", "")},
+            )
         except TariffGuidePipelineStaleReceiptError as exc:
             self._send_slr_json(
                 HTTPStatus.CONFLICT,

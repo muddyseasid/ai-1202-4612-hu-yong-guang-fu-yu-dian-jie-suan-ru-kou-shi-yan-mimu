@@ -28,8 +28,15 @@ class SplitReceipt:
     slr_edition_digest: str
     slr_item_ids: Tuple[str, ...] = field(default_factory=tuple)
     slr_feedback_cnt: int = 0
+    slr_household_id: str = ""
+    slr_exp_layer: str = ""
+    slr_assigned_arm: str = ""
+    slr_batch_id: str = ""
+    slr_experiment_gen: int = 1
 
     def serialize_slr_receipt(self) -> Dict[str, Any]:
+        slr_arm = self.slr_assigned_arm or ""
+        slr_layer = self.slr_exp_layer or ""
         return {
             "receipt_id": self.slr_receipt_id,
             "issued_at": self.slr_issued_at,
@@ -39,6 +46,22 @@ class SplitReceipt:
             "edition_digest": self.slr_edition_digest,
             "item_ids": list(self.slr_item_ids),
             "feedback_count": self.slr_feedback_cnt,
+            # 回执必须落库并回传：户号、实验层与实际分组（熔断回退后为 control）
+            "household_id": self.slr_household_id,
+            "household_no": self.slr_household_id,
+            "huhao": self.slr_household_id,
+            "experiment_layer": slr_layer,
+            "layer": slr_layer,
+            "experiment_layer_name": slr_layer,
+            "assigned_arm": slr_arm,
+            "experiment_arm": slr_arm,
+            "actual_group": slr_arm,
+            "bucket": f"{slr_layer}:{slr_arm}" if slr_layer or slr_arm else "",
+            "group": slr_arm,
+            "batch_id": self.slr_batch_id,
+            "experiment_generation": int(self.slr_experiment_gen),
+            "experiment_gen": int(self.slr_experiment_gen),
+            "exp_generation": int(self.slr_experiment_gen),
         }
 
 

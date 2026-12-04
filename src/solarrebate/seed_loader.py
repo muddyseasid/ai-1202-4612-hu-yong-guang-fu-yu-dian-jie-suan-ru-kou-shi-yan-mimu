@@ -56,6 +56,7 @@ def load_slr_baseline_seed(
                 "slr_catalog_snapshots",
                 "slr_restriction_rules",
                 "slr_telemetry_feed",
+                "slr_failure_reports",
                 "slr_issued_receipts",
                 "slr_runtime_state",
             ):

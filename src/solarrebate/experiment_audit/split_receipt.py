@@ -16,8 +16,8 @@ def slr_compute_edition_digest(slr_editions: TariffGuideEditionVector, slr_iids:
     return hashlib.sha256(slr_body.encode("utf-8")).hexdigest()[:24]
 
 
-def slr_build_receipt_id(slr_at: str, rebate_query: str, slr_dig: str) -> str:
-    slr_seed = f"{slr_at}|{rebate_query}|{slr_dig}|SPL"
+def slr_build_receipt_id(slr_at: str, rebate_query: str, slr_dig: str, slr_binding: str = "") -> str:
+    slr_seed = f"{slr_at}|{rebate_query}|{slr_dig}|{slr_binding or 'SPL'}"
     return "SPL-" + hashlib.sha256(slr_seed.encode("utf-8")).hexdigest()[:12].upper()
 
 
